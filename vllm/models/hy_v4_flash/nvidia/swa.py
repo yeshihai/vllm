@@ -22,8 +22,8 @@ class FlashSparseImpl(HYV4FlashMLASparseImpl):
     def _compute_fp8_mixed_batch(
         self, num_heads: int, vllm_config: VllmConfig, sliding_window: int | None
     ) -> bool:
-        # Preserve main's mixed-batch routing outside HiSparse. Only the
-        # host-backed path needs the separate prefill/decode route.
+        # Only host-backed KV needs the separate prefill/decode route; SWA
+        # and non-HiSparse layers use the mixed-batch kernel.
         if (
             sliding_window is not None
             or vllm_config.attention_config.hisparse_config is None
@@ -33,11 +33,11 @@ class FlashSparseImpl(HYV4FlashMLASparseImpl):
 
 
 class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
-    """Builder for HY4 Flash's full-attention sparse layers.
+    """Builder for HY4 Flash's sparse MLA layers.
 
-    With a host-backed fp8 cache they take the separate prefill/decode route,
-    which gathers evicted pages; the mixed-batch kernel reads the cache
-    directly and cannot.
+    With a host-backed fp8 cache the full-attention layers take the separate
+    prefill/decode route, which gathers evicted pages; the mixed-batch kernel
+    reads the cache directly and cannot.
     """
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
@@ -49,24 +49,26 @@ class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
         return max_decode_query_len(vllm_config)
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # Preserve main's mixed-batch routing outside HiSparse. Only the
-        # host-backed path needs the separate prefill/decode route.
-        if not self.use_hisparse:
-            self.fp8_use_mixed_batch = True
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
+        fp8_use_mixed_batch = layer.impl.fp8_use_mixed_batch
+        # HiSparse keeps the reorder threshold at one token; a spec config
+        # raises it and can produce decodes of different lengths. The fp8
+        # host gather needs one query length per decode.
+        if (
+            vllm_config.attention_config.hisparse_config is not None
+            and vllm_config.num_speculative_tokens > 0
+            and layer.impl.kv_cache_dtype == "fp8_ds_mla"
+            and not fp8_use_mixed_batch
+        ):
+            raise NotImplementedError(
+                "HiSparse with fp8_ds_mla does not support speculative "
+                "decoding; run without speculative decoding or use bf16 KV."
+            )
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.fp8_use_mixed_batch = fp8_use_mixed_batch
         assert layer.topk_buffer_width is not None
         self.topk_tokens = layer.topk_buffer_width
         self.topk_tokens_tensor.fill_(self.topk_tokens)
-
-
-class FlashSWAMetadataBuilder(FlashSparseMetadataBuilder):
-    """Builder for HY4 Flash's sliding-window sparse layers."""
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # SWA pages stay GPU-resident and are never HiSparse sources.
-        self.fp8_use_mixed_batch = True
 
 
 class FlashSparseBackend(HYV4FlashMLASparseBackend):
@@ -88,10 +90,6 @@ class FlashSparseBackend(HYV4FlashMLASparseBackend):
 
 
 class FlashSWABackend(FlashSparseBackend):
-    @staticmethod
-    def get_builder_cls():
-        return FlashSWAMetadataBuilder
-
     @classmethod
     def supports_sliding_window(cls):
         return True
