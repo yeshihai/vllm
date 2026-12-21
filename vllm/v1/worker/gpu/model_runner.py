@@ -93,6 +93,7 @@ from vllm.utils.torch_utils import (
     async_tensor_h2d,
     current_stream,
 )
+from vllm.v1.attention.ops.shardq import release_shardq_buffers
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -1303,6 +1304,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.attn_groups,
                         self.kv_cache_config,
                         self.cudagraph_manager.capture_stream,
+                        pcp_manager=self.pcp_manager,
                     )
                     if self.speculator is not None:
                         with self.draft_context():
@@ -1649,7 +1651,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Get query_start_loc.
         # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
-        num_reqs_padded = batch_desc.num_reqs or num_reqs
+        # A PCP descriptor sizes the local graph; staging still holds all requests.
+        num_reqs_padded = max(num_reqs, batch_desc.num_reqs or 0)
         query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
@@ -2001,6 +2004,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
+        dispatch_num_reqs = num_reqs
         num_toks = scheduler_output.total_num_scheduled_tokens
         max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
         batch_req_state, uniform_tok_count = self.gather_batch_req_state(
@@ -2012,7 +2016,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
             if self.pcp_manager is not None:
-                num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
+                dispatch_num_reqs, num_toks = self.pcp_manager.get_dispatch_shape(
                     batch_req_state.num_scheduled_tokens,
                     batch_req_state.is_prefilling_np,
                 )
@@ -2033,7 +2037,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
-            num_reqs,
+            dispatch_num_reqs,
             num_toks,
             uniform_tok_count,
             self.dp_size,
@@ -2747,6 +2751,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if (kv_cache := getattr(self, "extensible_kv_cache", None)) is not None:
             kv_cache.free()
             self.extensible_kv_cache = None
+        # The ShardQ exchange workspace is process-wide and its peer pointers
+        # belong to this engine's TP group, so a later engine allocates its own.
+        release_shardq_buffers()
 
         gc.collect()
         # cuBLAS workspaces created during capture would keep the graph pool alive.

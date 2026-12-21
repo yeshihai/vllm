@@ -58,9 +58,11 @@ class EngramConfig:
     Grace host memory when enabled and HBM when disabled."""
 
     disk_offload: bool = False
-    """Keep Qwen4Exp PLE tables in the checkpoint files and read each step's
-    rows on the host instead of allocating the table. Takes precedence over
-    cpu_offload."""
+    """Keep the tables in the checkpoint's safetensors files and read each
+    step's rows on the host instead of allocating the table in device or pinned
+    host memory (useful on unified-memory GPUs, where pinned memory comes out of
+    the same pool as the weights). Replaces cpu_offload. Supported for Qwen4Exp
+    PLE tables on CUDA and DeepSeek V4.1 Engram tables."""
 
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.
@@ -81,6 +83,11 @@ class EngramConfig:
     effort, falls back to ordinary pinned pages). Prefaulting the tables at
     startup takes longer. Requires cpu_offload without dp_shared_memory.
     Always on for private tables on ROCm."""
+
+    pcp_shared_memory: bool = False
+    """Share each TP shard of CPU-offloaded V4.1 tables across same-host PCP
+    replicas. Requires DP=PP=1 and sufficient shared /dev/shm capacity.
+    This changes storage ownership only, not token or hash-head sharding."""
 
     peer_group_size: int = 0
     """Split each table's rows over this many GPUs of several engines (the sum
@@ -123,6 +130,23 @@ class EngramConfig:
 
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
+        if self.pcp_shared_memory and (
+            not self.cpu_offload
+            or self.dp_shared_memory
+            or self.use_thp
+            or self.disk_offload
+        ):
+            raise ValueError(
+                "pcp_shared_memory requires cpu_offload without "
+                "dp_shared_memory, use_thp, or disk_offload."
+            )
+        if self.disk_offload:
+            if self.dp_shared_memory or self.use_thp:
+                raise ValueError(
+                    "disk_offload cannot be combined with dp_shared_memory or use_thp"
+                )
+            # The tables stay on disk, so there is no host copy to offload.
+            self.cpu_offload = False
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
@@ -159,6 +183,11 @@ class EngramConfig:
             if model_config is not None
             else None
         )
+        if self.pcp_shared_memory and (
+            model_config is None
+            or model_config.architecture != "DeepseekV41ForCausalLM"
+        ):
+            raise ValueError("pcp_shared_memory currently requires DeepSeek-V4.1.")
         if (
             model_config is None
             or field is None
@@ -175,11 +204,14 @@ class EngramConfig:
         if self.disk_offload:
             from vllm.platforms import current_platform
 
-            if field != "ple_layer_ids" or not (
-                current_platform.is_cuda() or current_platform.is_xpu()
-            ):
+            if field == "ple_layer_ids":
+                if not (current_platform.is_cuda() or current_platform.is_xpu()):
+                    raise ValueError("Qwen4Exp disk_offload requires CUDA or XPU")
+            elif self.embedding_across_dp or self.peer_group_size:
+                # Each DeepSeek V4.1 rank reads only its own TP rows.
                 raise ValueError(
-                    "disk_offload requires a Qwen4Exp model on CUDA or XPU"
+                    "DeepSeek V4.1 disk_offload cannot be combined with "
+                    "embedding_across_dp or peer_group_size"
                 )
         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
             raise ValueError(
@@ -217,6 +249,12 @@ class EngramConfig:
 
     def verify_parallel_config(self, parallel_config: "ParallelConfig") -> None:
         """Reject unsupported embedding parallel topologies."""
+        if self.pcp_shared_memory and (
+            parallel_config.prefill_context_parallel_size <= 1
+            or parallel_config.data_parallel_size != 1
+            or parallel_config.pipeline_parallel_size != 1
+        ):
+            raise ValueError("pcp_shared_memory requires PCP>1 and DP=PP=1.")
         if self.dp_shared_memory:
             if parallel_config.data_parallel_size <= 1:
                 raise ValueError("dp_shared_memory requires data_parallel_size > 1.")

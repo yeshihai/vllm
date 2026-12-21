@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
@@ -49,7 +50,11 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.shardq import ShardQSplit, build_shardq_split
+from vllm.v1.attention.ops.shardq import (
+    ShardQEligibility,
+    ShardQSplit,
+    build_shardq_split,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -62,6 +67,28 @@ logger = init_logger(__name__)
 # The DSA indexer K cache is always quantized; "auto" means fp8 (V3.2 layout)
 # and mxfp4 is the opt-in Blackwell and gfx950 path.
 DSA_INDEXER_KV_DTYPES = ("fp8", "mxfp4")
+
+
+def _resolve_shardq_eligibility(
+    static_forward_context: dict[str, Any], layer_names: list[str]
+) -> ShardQEligibility | None:
+    """The model's split hook, if this indexer's layers expose one.
+
+    The indexer scores the same rows the attention reads, so a model that
+    rejects splits in its attention path must reject them here too.
+    """
+    hooks: dict[int, ShardQEligibility] = {}
+    for name in layer_names:
+        layer = static_forward_context.get(name)
+        if layer is None or not getattr(layer, "use_shardq", False):
+            continue
+        hook = getattr(layer, "shardq_eligibility", None)
+        if hook is not None:
+            implementation = getattr(hook, "__func__", hook)
+            hooks.setdefault(id(implementation), hook)
+    if len(hooks) > 1:
+        raise ValueError("ShardQ layers expose multiple eligibility callbacks")
+    return next(iter(hooks.values()), None)
 
 
 def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
@@ -1055,6 +1082,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             getattr(layers.get(name), "use_sp_shardq", False)
             for name in self.layer_names
         )
+        # A model that owns the layout may reject splits its builders would
+        # read as decodes; the indexer must compact the same rows the
+        # attention reads.
+        self.shardq_eligibility = _resolve_shardq_eligibility(layers, self.layer_names)
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1153,10 +1184,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.dcp_rank_tensor = torch.tensor(
             self.dcp_rank, dtype=torch.int32, device=self.device
         )
-        # Only decode tokens are expanded: at most next_n per request. Allocated
-        # after the memory profile, so it must not scale with the token budget.
+        # PCP replay capture can use both local segments of each request as
+        # short decode rows. Keep this bounded by request count, not token budget.
+        max_local_reqs = scheduler_config.max_num_seqs * (2 if self.use_pcp else 1)
         max_decode_tokens = min(
-            scheduler_config.max_num_seqs * next_n,
+            max_local_reqs * next_n,
             scheduler_config.max_num_batched_tokens,
         )
         self.expanded_block_table_buffer = torch.zeros(
@@ -1208,6 +1240,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 dtype=torch.int64,
                 device=self.device,
             )
+            if self.use_pcp:
+                self.pcp_compressed_slot_mapping_buffer = torch.empty(
+                    scheduler_config.max_num_batched_tokens * self.pcp_world_size,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
             # Buffer for compressed seq_lens in decode path
             self.expanded_seq_lens_buffer = torch.zeros(
                 (scheduler_config.max_num_batched_tokens,),
@@ -1571,9 +1609,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 cp_interleave=self.cp_kv_cache_interleave_size,
             )
             if common_attn_metadata.pcp_partitioned:
-                compressed_slot_mapping = get_pcp_group().all_gather(
+                compressed_slot_mapping = self.pcp_compressed_slot_mapping_buffer[
+                    : padded_num_tokens * self.pcp_world_size
+                ]
+                dist.all_gather_into_tensor(
+                    compressed_slot_mapping,
                     self.compressed_slot_mapping_buffer[:padded_num_tokens],
-                    dim=0,
+                    group=get_pcp_group().device_group,
                 )
 
         # PCP decode sharding keeps a zero-token placeholder on ranks that own
@@ -1607,9 +1649,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         split = (
             build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_sp_shardq
+                common_attn_metadata,
+                self.vllm_config,
+                self.use_sp_shardq,
+                eligibility=self.shardq_eligibility,
             )
-            if self.use_shardq
+            if self.use_shardq and num_prefills > 0
             else None
         )
         if split is not None and split.sequence_parallel:
