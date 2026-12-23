@@ -317,59 +317,6 @@ class ShardQWorkspace(DirectCPWorkspace):
 
 # Shared by every ShardQ layer; without it the exchanges use NCCL.
 _workspace: ShardQWorkspace | None = None
-# The exchange layout `_workspace` was allocated for.
-_workspace_signature: tuple[int | torch.dtype, ...] | None = None
-
-
-def _shardq_buffer_signature(
-    world_size: int,
-    device_index: int,
-    num_heads: int,
-    query_head_dim: int,
-    output_head_dim: int,
-    query_dtype: torch.dtype,
-    output_dtype: torch.dtype,
-    max_num_tokens: int,
-    max_local_tokens: int,
-    num_ubatches: int,
-) -> tuple[int | torch.dtype, ...]:
-    """The exchange layout a workspace's buffers are sized for."""
-    return (
-        world_size,
-        device_index,
-        num_heads,
-        query_head_dim,
-        output_head_dim,
-        query_dtype,
-        output_dtype,
-        max_num_tokens,
-        max_local_tokens,
-        num_ubatches,
-    )
-
-
-def _check_shardq_workspace(
-    existing: tuple[int | torch.dtype, ...] | None,
-    requested: tuple[int | torch.dtype, ...],
-) -> None:
-    """Reject reusing the process-wide workspace for a different layout."""
-    if existing is not None and existing != requested:
-        raise RuntimeError(
-            f"ShardQ exchange buffers are already allocated for {existing}, not "
-            f"{requested}; models with different ShardQ layouts cannot share a process"
-        )
-
-
-def release_shardq_buffers() -> None:
-    """Drop the process-wide exchange workspace and its group-bound peer pointers.
-
-    The buffers and the peer pointers `symm_mem.rendezvous` returned belong to
-    the TP group that allocated them, so a later engine in the same process must
-    allocate its own instead of reusing them.
-    """
-    global _workspace, _workspace_signature
-    _workspace = None
-    _workspace_signature = None
 
 
 def shardq_rank_tokens(vllm_config: "VllmConfig", num_tokens: int) -> int:
@@ -395,32 +342,16 @@ def allocate_shardq_buffers(
         "token (sparse_mla_shard_q).",
         vllm_config.attention_config.sparse_mla_shard_q_min_tokens,
     )
-    global _workspace, _workspace_signature
+    global _workspace
     group = get_tp_group()
-    if not direct_cp_enabled(group, torch.bfloat16, None):
+    if _workspace is not None or not direct_cp_enabled(group, torch.bfloat16, None):
         return
     max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
     max_local_tokens = shardq_rank_tokens(vllm_config, max_num_tokens)
     num_ubatches = max(vllm_config.parallel_config.num_ubatches, 1)
-    device_index = torch.accelerator.current_device_index()
-    signature = _shardq_buffer_signature(
-        group.world_size,
-        device_index,
-        num_heads,
-        query_head_dim,
-        output_head_dim,
-        query_dtype,
-        output_dtype,
-        max_num_tokens,
-        max_local_tokens,
-        num_ubatches,
+    device = torch.device(
+        current_platform.device_type, torch.accelerator.current_device_index()
     )
-    if _workspace is not None:
-        # One workspace serves every ShardQ layer of a model; another model in
-        # the same process may only share it when it needs the same layout.
-        _check_shardq_workspace(_workspace_signature, signature)
-        return
-    device = torch.device(current_platform.device_type, device_index)
     _workspace = ShardQWorkspace(
         group.device_group,
         device,
@@ -431,7 +362,6 @@ def allocate_shardq_buffers(
         ),
         out=((max_num_tokens, num_heads, output_head_dim), output_dtype),
     )
-    _workspace_signature = signature
 
 
 def _all_to_all(

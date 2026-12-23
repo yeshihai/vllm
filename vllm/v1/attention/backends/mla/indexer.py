@@ -346,14 +346,6 @@ class DeepseekV41IndexerBackend(DeepseekV4IndexerBackend):
         return "DEEPSEEK_V41_INDEXER"
 
     @staticmethod
-    def get_builder_cls() -> type["DeepseekV32IndexerMetadataBuilder"]:
-        from vllm.models.deepseek_v41.indexer_metadata import (
-            DeepseekV41IndexerMetadataBuilder,
-        )
-
-        return DeepseekV41IndexerMetadataBuilder
-
-    @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         # SM12x kernels only instantiate 64-token sparse-MLA blocks (128
         # trips the block_kv assert, #59203).
